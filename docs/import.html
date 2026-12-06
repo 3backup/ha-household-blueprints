@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Import household blueprints</title>
+<style>
+*{box-sizing:border-box}body{max-width:39rem;margin:4rem auto;padding:0 1rem;font:1rem/1.5 system-ui,sans-serif;color:#142d37;background:#f7faf9}h1{line-height:1.15}label{display:block;font-weight:650}input{width:100%;margin:.4rem 0;padding:.6rem;font:inherit}p{margin:.8rem 0}a{color:#054e63}nav{display:grid;gap:.8rem;margin-top:1.25rem}nav a{display:block;padding:.7rem 1rem;background:#105864;color:white;border-radius:.35rem;text-decoration:none}nav a[aria-disabled=true]{background:#e2e8e7;color:#364441}input:focus-visible,a:focus-visible{outline:3px solid #aa5112;outline-offset:3px}
+</style>
+<main>
+<h1>Import household blueprints</h1>
+<p>Enter the GitHub repository that hosts this copy. The links use its <code>main</code> branch. Home Assistant will preview the selected blueprint before installing it.</p>
+<label for="source">GitHub repository URL</label>
+<input id="source" type="url" autocomplete="off" spellcheck="false" placeholder="https://github.com/owner/repository" aria-describedby="hint">
+<p id="hint" role="status">Enter a repository URL to enable the links.</p>
+<nav aria-label="Blueprint imports">
+<a data-file="weekly_agenda" aria-disabled="true">Import weekly household agenda</a>
+<a data-file="night_window" aria-disabled="true">Import night window reminder</a>
+</nav>
+</main>
+<script>
+const source = document.querySelector('#source');
+const hint = document.querySelector('#hint');
+const links = document.querySelectorAll('nav a');
+function updateLinks() {
+  const match = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+?)\/?$/i.exec(source.value.trim());
+  const valid = match && ![match[1], match[2]].some(part => part === '.' || part === '..');
+  for (const link of links) {
+    link.removeAttribute('href');
+    link.setAttribute('aria-disabled', String(!valid));
+    if (valid) {
+      const file = 'https://github.com/' + match[1] + '/' + match[2] + '/blob/main/blueprints/automation/household/' + link.dataset.file + '.yaml';
+      const target = new URL('https://my.home-assistant.io/redirect/blueprint_import/');
+      target.searchParams.set('blueprint_url', file);
+      link.href = target.href;
+    }
+  }
+  hint.textContent = valid ? 'Choose a blueprint to open in Home Assistant.' : 'Enter a GitHub repository URL to enable the links.';
+}
+source.addEventListener('input', updateLinks);
+const host = location.hostname.match(/^([\w-]+)\.github\.io$/i);
+const project = location.pathname.split('/')[1];
+if (host && project) source.value = 'https://github.com/' + host[1] + '/' + project;
+updateLinks();
+</script>
+</html>

@@ -1,0 +1,21 @@
+name: Test household automations
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['2026.11.1', '2026.12.0']
+        feature: [weekly_agenda, night_window]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run in isolated Home Assistant
+        env:
+          HA_VERSION: ${{ matrix.version }}
+          FEATURE: ${{ matrix.feature }}
+        run: |
+          docker run --rm --network none -v "$GITHUB_WORKSPACE:/suite:ro" --entrypoint python \
+            "ghcr.io/home-assistant/home-assistant:$HA_VERSION" "/suite/tests/$FEATURE/test_$FEATURE.py"
