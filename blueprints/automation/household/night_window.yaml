@@ -1,0 +1,230 @@
+blueprint:
+  name: "Open window overnight / Otwarte okno na noc"
+  description: >-
+    Ask once after a window stays open at night. A Telegram group member can
+    keep it open until morning. Create a separate Text helper for each window.
+    / Zapytaj po dłuższym otwarciu okna. Jedna osoba może wyciszyć pytania
+    do rana. Utwórz osobny pomocnik Tekst dla każdego okna.
+  domain: automation
+  homeassistant:
+    min_version: 2026.11.1
+  input:
+    contact:
+      name: "Window contact / Kontaktron"
+      description: "On = open, off = closed. / On = otwarte, off = zamknięte."
+      selector:
+        entity:
+          filter:
+            - domain: binary_sensor
+    availability:
+      name: "Optional availability sensors / Opcjonalne czujniki dostępności"
+      description: "All selected sensors must be on. / Wszystkie wybrane czujniki muszą być w stanie on."
+      default: []
+      selector:
+        entity:
+          multiple: true
+          filter:
+            - domain: binary_sensor
+    night_start:
+      name: "Start of night / Początek nocy"
+      default: "21:00:00"
+      selector:
+        time:
+    night_end:
+      name: "End of night / Koniec nocy"
+      default: "07:00:00"
+      selector:
+        time:
+    duration:
+      name: "Minutes continuously open / Minuty ciągłego otwarcia"
+      default: 60
+      selector:
+        number:
+          min: 1
+          max: 720
+          mode: box
+    helper:
+      name: "Text helper for this window / Pomocnik Tekst tego okna"
+      description: >-
+        Leave the initial value unset. Set the length limit to 40 characters or more.
+        / Bez wartości początkowej. Ustaw maksymalną długość co najmniej 40.
+      selector:
+        entity:
+          filter:
+            - domain: input_text
+    bot_entry:
+      name: "Telegram bot / Bot Telegram"
+      selector:
+        config_entry:
+          integration: telegram_bot
+    bot_events:
+      name: "Same bot's Update event / Zdarzenia tego samego bota"
+      selector:
+        entity:
+          filter:
+            - domain: event
+              integration: telegram_bot
+    chat_id:
+      name: "Allowed chat ID / ID dozwolonego czatu"
+      description: "Use the signed numeric ID, including any minus sign. / Wpisz ID liczbowe ze znakiem."
+      selector:
+        text:
+    user_ids:
+      name: "Users allowed to confirm / Użytkownicy uprawnieni do potwierdzenia"
+      description: "Numeric user IDs separated by commas. / Liczbowe ID oddzielone przecinkami."
+      selector:
+        text:
+    language:
+      name: "Message language / Język wiadomości"
+      default: en
+      selector:
+        select:
+          options:
+            - en
+            - pl
+
+mode: queued
+max: 25
+triggers:
+  - trigger: time_pattern
+    minutes: "/1"
+    id: check
+  - trigger: state
+    entity_id: !input contact
+    to: "off"
+    id: closed
+  - trigger: state
+    entity_id: !input bot_events
+    id: callback
+
+actions:
+  - variables:
+      contact: !input contact
+      bridges: !input availability
+      helper: !input helper
+      start_time: !input night_start
+      end_time: !input night_end
+      duration: !input duration
+      bot_entry: !input bot_entry
+      chat_id: !input chat_id
+      user_ids: !input user_ids
+      language: !input language
+  - condition: template
+    value_template: "{{ states[helper] is not none and not is_state(helper, 'unavailable') }}"
+  - variables:
+      hhmmss: "{{ now().strftime('%H:%M:%S') }}"
+      memory: "{{ states(helper) }}"
+      bridges_online: "{{ bridges | reject('is_state', 'on') | list | count == 0 }}"
+      display_name: "{{ state_attr(contact, 'friendly_name') or ('Okno' if language == 'pl' else 'Window') }}"
+  - variables:
+      in_night: >-
+        {{ (start_time > end_time and (hhmmss >= start_time or hhmmss < end_time))
+           or (start_time < end_time and start_time <= hhmmss < end_time) }}
+      night: >-
+        {{ (now().date() - timedelta(days=1) if start_time > end_time and hhmmss < end_time
+            else now().date()).isoformat() }}
+      open_now: "{{ is_state(contact, 'on') and bridges_online }}"
+  - choose:
+      - conditions: "{{ trigger.id == 'callback' }}"
+        sequence:
+          - condition: template
+            value_template: >-
+              {% set s = trigger.to_state %}
+              {% set a = s.attributes if s is not none else {} %}
+              {% set msg = a.get('message') or {} %}
+              {% set bot = a.get('bot') or {} %}
+              {% set number = msg.get('message_id') | int(0) %}
+              {% set user = a.get('user_id') | int(0) %}
+              {{ s is not none and trigger.from_state is not none
+                 and s.state != trigger.from_state.state
+                 and 0 <= as_timestamp(now()) - as_timestamp(s.state, 0) < 120
+                 and a.get('event_type') == 'telegram_callback'
+                 and a.get('data') == '/household_window_overnight'
+                 and a.get('id') and bot.get('config_entry_id') == bot_entry
+                 and bot.get('id') is not none and (msg.get('from') or {}).get('id') == bot.id
+                 and chat_id | int(0) != 0 and a.get('chat_id') | int(0) == chat_id | int(0)
+                 and (msg.get('chat') or {}).get('id') | int(0) == chat_id | int(0)
+                 and user > 0 and user | string in (user_ids | string).split(',') | map('trim') | list
+                 and in_night and open_now and number > 0
+                 and memory == night ~ '|' ~ number }}
+          - action: input_text.set_value
+            target:
+              entity_id: !input helper
+            data:
+              value: "{{ night ~ '|quiet' }}"
+          - action: telegram_bot.answer_callback_query
+            continue_on_error: true
+            data:
+              config_entry_id: !input bot_entry
+              callback_query_id: "{{ trigger.to_state.attributes.id }}"
+              show_alert: false
+              message: "{{ 'Wyciszono do rana.' if language == 'pl' else 'Muted until morning.' }}"
+          - action: telegram_bot.edit_message
+            data:
+              config_entry_id: !input bot_entry
+              chat_id: !input chat_id
+              message_id: "{{ trigger.to_state.attributes.message.message_id }}"
+              parse_mode: plain_text
+              message: >-
+                {{ display_name ~ (' · wyciszono do ' if language == 'pl' else ' · muted until ')
+                   ~ end_time[:5] }}
+              inline_keyboard: []
+      - conditions: "{{ (trigger.id == 'closed' or is_state(contact, 'off')) and bridges_online }}"
+        sequence:
+          - condition: template
+            value_template: "{{ memory != '' and not (in_night and memory == night ~ '|quiet') }}"
+          - action: input_text.set_value
+            target:
+              entity_id: !input helper
+            data:
+              value: ""
+      - conditions: >-
+          {{ trigger.id == 'check' and open_now and in_night
+             and not memory.startswith(night ~ '|') }}
+        sequence:
+          - condition: template
+            value_template: >-
+              {% set changed = expand([contact] + bridges)
+                 | map(attribute='last_changed') | map('as_timestamp') | list %}
+              {{ changed | count == (1 + bridges | count)
+                 and as_timestamp(now()) - (changed | max) >= duration | float * 60 }}
+          # Reserve before calling Telegram. A response can be lost after the message arrived.
+          - action: input_text.set_value
+            target:
+              entity_id: !input helper
+            data:
+              value: "{{ night ~ '|sending' }}"
+          - action: telegram_bot.send_message
+            continue_on_error: true
+            response_variable: delivery
+            data:
+              config_entry_id: !input bot_entry
+              chat_id: !input chat_id
+              parse_mode: plain_text
+              disable_notification: true
+              message: >-
+                {{ display_name ~ (' · okno otwarte. Zostawić na noc?' if language == 'pl'
+                                   else ' · window is open. Leave it open tonight?') }}
+              inline_keyboard:
+                - - - "{{ 'Tak, na noc' if language == 'pl' else 'Yes, for tonight' }}"
+                    - "/household_window_overnight"
+          - variables:
+              messages: "{{ (delivery | default({}, true)).get('chats', []) }}"
+          - if: >-
+              {{ messages | count == 1 and messages[0].get('chat_id') | int(0) == chat_id | int(0)
+                 and messages[0].get('message_id') | int(0) > 0 }}
+            then:
+              - action: input_text.set_value
+                target:
+                  entity_id: !input helper
+                data:
+                  value: "{{ night ~ '|' ~ messages[0].message_id }}"
+            else:
+              - action: persistent_notification.create
+                data:
+                  notification_id: "{{ 'household_window_' ~ helper.split('.')[-1] }}"
+                  title: "{{ 'Sprawdź dostarczenie powiadomienia' if language == 'pl' else 'Check window reminder delivery' }}"
+                  message: >-
+                    {{ ('Nie udało się potwierdzić wysyłki. Sprawdź Telegram i ślad automatyzacji.'
+                        if language == 'pl' else
+                        'Delivery could not be confirmed. Check Telegram and the automation trace.') }}
