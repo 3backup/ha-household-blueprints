@@ -57,13 +57,6 @@ blueprint:
       selector:
         config_entry:
           integration: telegram_bot
-    bot_events:
-      name: "Same bot's Update event / Zdarzenia tego samego bota"
-      selector:
-        entity:
-          filter:
-            - domain: event
-              integration: telegram_bot
     chat_id:
       name: "Allowed chat ID / ID dozwolonego czatu"
       description: "Use the signed numeric ID, including any minus sign. / Wpisz ID liczbowe ze znakiem."
@@ -93,8 +86,12 @@ triggers:
     entity_id: !input contact
     to: "off"
     id: closed
-  - trigger: state
-    entity_id: !input bot_events
+  # An event entity may restore its previous callback as state after a reload.
+  # The bot fires this bus event only when it receives a new update.
+  - trigger: event
+    event_type: telegram_callback
+    event_data:
+      data: /household_window_overnight
     id: callback
 
 actions:
@@ -129,17 +126,12 @@ actions:
         sequence:
           - condition: template
             value_template: >-
-              {% set s = trigger.to_state %}
-              {% set a = s.attributes if s is not none else {} %}
+              {% set a = trigger.event.data %}
               {% set msg = a.get('message') or {} %}
               {% set bot = a.get('bot') or {} %}
               {% set number = msg.get('message_id') | int(0) %}
               {% set user = a.get('user_id') | int(0) %}
-              {{ s is not none and trigger.from_state is not none
-                 and s.state != trigger.from_state.state
-                 and 0 <= as_timestamp(now()) - as_timestamp(s.state, 0) < 120
-                 and a.get('event_type') == 'telegram_callback'
-                 and a.get('data') == '/household_window_overnight'
+              {{ 0 <= as_timestamp(now()) - as_timestamp(trigger.event.time_fired) < 120
                  and a.get('id') and bot.get('config_entry_id') == bot_entry
                  and bot.get('id') is not none and (msg.get('from') or {}).get('id') == bot.id
                  and chat_id | int(0) != 0 and a.get('chat_id') | int(0) == chat_id | int(0)
@@ -156,20 +148,20 @@ actions:
             continue_on_error: true
             data:
               config_entry_id: !input bot_entry
-              callback_query_id: "{{ trigger.to_state.attributes.id }}"
+              callback_query_id: "{{ trigger.event.data.id }}"
               show_alert: false
               message: "{{ 'Wyciszono do rana.' if language == 'pl' else 'Muted until morning.' }}"
           - action: telegram_bot.edit_message
             data:
               config_entry_id: !input bot_entry
               chat_id: !input chat_id
-              message_id: "{{ trigger.to_state.attributes.message.message_id }}"
+              message_id: "{{ trigger.event.data.message.message_id }}"
               parse_mode: plain_text
               message: >-
                 {{ display_name ~ (' · wyciszono do ' if language == 'pl' else ' · muted until ')
                    ~ end_time[:5] }}
               inline_keyboard: []
-      - conditions: "{{ (trigger.id == 'closed' or is_state(contact, 'off')) and bridges_online }}"
+      - conditions: "{{ trigger.id == 'closed' or (is_state(contact, 'off') and bridges_online) }}"
         sequence:
           - condition: template
             value_template: "{{ memory != '' and not (in_night and memory == night ~ '|quiet') }}"
@@ -188,12 +180,10 @@ actions:
                  | map(attribute='last_changed') | map('as_timestamp') | list %}
               {{ changed | count == (1 + bridges | count)
                  and as_timestamp(now()) - (changed | max) >= duration | float * 60 }}
-          # Reserve before calling Telegram. A response can be lost after the message arrived.
-          - action: input_text.set_value
-            target:
-              entity_id: !input helper
-            data:
-              value: "{{ night ~ '|sending' }}"
+          # The integration registers its services before marking the bot entry loaded.
+          # A local setup delay is retryable. Only reserve after dispatch returns.
+          - condition: template
+            value_template: "{{ config_entry_attr(bot_entry, 'state') == 'loaded' }}"
           - action: telegram_bot.send_message
             continue_on_error: true
             response_variable: delivery
@@ -220,6 +210,11 @@ actions:
                 data:
                   value: "{{ night ~ '|' ~ messages[0].message_id }}"
             else:
+              - action: input_text.set_value
+                target:
+                  entity_id: !input helper
+                data:
+                  value: "{{ night ~ '|sending' }}"
               - action: persistent_notification.create
                 data:
                   notification_id: "{{ 'household_window_' ~ helper.split('.')[-1] }}"
