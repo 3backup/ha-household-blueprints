@@ -1,0 +1,203 @@
+blueprint:
+  name: Weekly household agenda
+  description: >-
+    Send one seven-day summary from your calendars and to-do list. Select the
+    delivery action below. By default the message appears in Home Assistant.
+  domain: automation
+  homeassistant:
+    min_version: 2026.11.0
+  input:
+    calendars:
+      name: Calendars
+      description: Choose the calendars to include. Events keep their calendar labels.
+      selector:
+        entity:
+          filter:
+            - domain: calendar
+          multiple: true
+    todo_list:
+      name: To-do list
+      selector:
+        entity:
+          filter:
+            - domain: todo
+    send_day:
+      name: Delivery day
+      description: The summary starts on this day and covers seven local calendar dates.
+      default: mon
+      selector:
+        select:
+          options:
+            - {label: Monday, value: mon}
+            - {label: Tuesday, value: tue}
+            - {label: Wednesday, value: wed}
+            - {label: Thursday, value: thu}
+            - {label: Friday, value: fri}
+            - {label: Saturday, value: sat}
+            - {label: Sunday, value: sun}
+    send_time:
+      name: Local delivery time
+      default: "08:00:00"
+      selector:
+        time:
+    language:
+      name: Message language
+      default: en
+      selector:
+        select:
+          options:
+            - {label: English, value: en}
+            - {label: Polski, value: pl}
+    delivery:
+      name: Delivery actions
+      description: 'Use {{ digest_message }} for the message body.'
+      default:
+        - action: persistent_notification.create
+          data:
+            message: "{{ digest_message }}"
+      selector:
+        action:
+
+mode: single
+triggers:
+  - trigger: time
+    at: !input send_time
+conditions:
+  - condition: time
+    weekday: !input send_day
+
+actions:
+  - variables:
+      calendars: !input calendars
+      todo_list: !input todo_list
+      language: !input language
+      start_time: "{{ today_at('00:00').isoformat() }}"
+      end_time: "{{ (today_at('00:00') + timedelta(days=7)).isoformat() }}"
+      calendars_read: []
+      task_reply: {}
+  - repeat:
+      for_each: "{{ calendars }}"
+      sequence:
+        - variables:
+            calendar_reply: {}
+        - if:
+            - condition: template
+              value_template: "{{ has_value(repeat.item) }}"
+          then:
+            - action: calendar.get_events
+              continue_on_error: true
+              target:
+                entity_id: "{{ repeat.item }}"
+              data:
+                start_date_time: "{{ start_time }}"
+                end_date_time: "{{ end_time }}"
+              response_variable: calendar_reply
+        - variables:
+            calendars_read: >-
+              {% set events = calendar_reply.get(repeat.item, {}).get('events') %}
+              {{ calendars_read + [{
+                'label': state_attr(repeat.item, 'friendly_name') or repeat.item,
+                'events': events
+              }] }}
+  - if:
+      - condition: template
+        value_template: "{{ has_value(todo_list) }}"
+    then:
+      - action: todo.get_items
+        continue_on_error: true
+        target:
+          entity_id: "{{ todo_list }}"
+        data:
+          status: needs_action
+        response_variable: task_reply
+  - variables:
+      digest_message: |-
+        {%- set pl = language == 'pl' -%}
+        {%- set begin = as_datetime(start_time) -%}
+        {%- set end = as_datetime(end_time) -%}
+        {%- set plan = namespace(rows=[], missing=0) -%}
+        {%- for calendar in calendars_read -%}
+          {%- if calendar.events is none -%}
+            {%- set plan.missing = plan.missing + 1 -%}
+          {%- else -%}
+            {%- for event in calendar.events -%}
+              {%- set parsed = as_datetime(event.start, none) -%}
+              {%- if parsed is not none -%}
+                {%- set all_day = event.start | string | length == 10 -%}
+                {%- set start = parsed if all_day else as_local(parsed) -%}
+                {%- set finish = as_datetime(event.end, none) -%}
+                {%- set when = start.strftime('%d.%m') -%}
+                {%- if all_day -%}
+                  {%- set last = (finish - timedelta(days=1)).date() if finish else start.date() -%}
+                  {%- set when = when ~ ('–' ~ last.strftime('%d.%m') if last > start.date() else (' · cały dzień' if pl else ' · all day')) -%}
+                  {%- set sort_time = today_at('00:00').replace(year=start.year, month=start.month, day=start.day) -%}
+                {%- else -%}
+                  {%- set sort_time = start -%}
+                  {%- set when = when ~ ' ' ~ start.strftime('%H:%M') -%}
+                  {%- if finish is not none -%}
+                    {%- set local_finish = as_local(finish) -%}
+                    {%- set when = when ~ '–' ~ local_finish.strftime('%H:%M' if start.date() == local_finish.date() else '%d.%m %H:%M') -%}
+                  {%- endif -%}
+                {%- endif -%}
+                {%- set title = (event.summary | default('', true) or ('Wydarzenie' if pl else 'Event')).split() | join(' ') -%}
+                {%- set label = calendar.label.split() | join(' ') -%}
+                {%- set text = '• ' ~ when ~ ' · ' ~ title | truncate(42, true, '…', 0) ~ ' (' ~ label | truncate(16, true, '…', 0) ~ ')' -%}
+                {%- set plan.rows = plan.rows + [{'sort': as_timestamp(sort_time), 'text': text}] -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {%- set out = namespace(lines=[]) -%}
+        {%- if plan.rows -%}
+          {%- set out.lines = [('Kalendarz' if pl else 'Calendar') ~ ' · ' ~ begin.strftime('%d.%m') ~ '–' ~ (end - timedelta(days=1)).strftime('%d.%m')] -%}
+          {%- for row in (plan.rows | sort(attribute='sort'))[:8] -%}
+            {%- set out.lines = out.lines + [row.text] -%}
+          {%- endfor -%}
+          {%- if plan.rows | length > 8 -%}
+            {%- set out.lines = out.lines + [('Pozostałe wydarzenia: ' if pl else 'Other events: ') ~ (plan.rows | length - 8)] -%}
+          {%- endif -%}
+        {%- endif -%}
+        {%- if plan.missing -%}
+          {%- set out.lines = out.lines + [('Niedostępne kalendarze: ' if pl else 'Unavailable calendars: ') ~ plan.missing] -%}
+        {%- endif -%}
+        {%- set items = task_reply.get(todo_list, {}).get('items') -%}
+        {%- set tasks = namespace(overdue=[], upcoming=[], undated=[]) -%}
+        {%- for item in items or [] -%}
+          {%- set title = item.summary.split() | join(' ') | truncate(42, true, '…', 0) -%}
+          {%- set due = item.get('due') -%}
+          {%- if not due -%}
+            {%- set tasks.undated = tasks.undated + [{'date': '', 'text': title}] -%}
+          {%- else -%}
+            {%- set parsed = as_datetime(due, none) -%}
+            {%- if parsed is not none -%}
+              {%- set date = (parsed if due | string | length == 10 else as_local(parsed)).date() -%}
+              {%- set row = {'date': date.isoformat(), 'text': date.strftime('%d.%m') ~ ' · ' ~ title} -%}
+              {%- if date < begin.date() -%}
+                {%- set tasks.overdue = tasks.overdue + [row] -%}
+              {%- elif date < end.date() -%}
+                {%- set tasks.upcoming = tasks.upcoming + [row] -%}
+              {%- endif -%}
+            {%- endif -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {%- for heading, rows, limit in [
+          ('Zaległe' if pl else 'Overdue', tasks.overdue, 4),
+          ('W tym tygodniu' if pl else 'This week', tasks.upcoming, 8),
+          ('Bez terminu' if pl else 'No due date', tasks.undated, 4)] -%}
+          {%- if rows -%}
+            {%- set out.lines = out.lines + ([''] if out.lines else []) + [heading] -%}
+            {%- for row in (rows | sort(attribute='date'))[:limit] -%}
+              {%- set out.lines = out.lines + ['• ' ~ row.text] -%}
+            {%- endfor -%}
+            {%- if rows | length > limit -%}
+              {%- set out.lines = out.lines + [('Pozostało: ' if pl else 'Other tasks: ') ~ (rows | length - limit)] -%}
+            {%- endif -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {%- if items is none -%}
+          {%- set out.lines = out.lines + [('Lista zadań niedostępna.' if pl else 'To-do list unavailable.')] -%}
+        {%- endif -%}
+        {{- out.lines | join('\n') -}}
+  - condition: template
+    value_template: "{{ digest_message | default('', true) | trim | length > 0 }}"
+  - sequence: !input delivery
