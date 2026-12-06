@@ -9,7 +9,7 @@
 
 To install directly from a downloaded copy, place either YAML file in `config/blueprints/automation/household/` in Home Assistant. Reload automations and open **Settings → Automations & scenes → Blueprints**. Select the blueprint to create an automation and choose your own entities. Each blueprint can be installed independently.
 
-For a copy hosted on GitHub, [open the import page](docs/import.html) in a browser and enter the repository URL. Each button opens Home Assistant's import dialog for one blueprint. You can also paste the link to an individual hosted YAML file directly in the Blueprints tab. [Home Assistant import guide](https://www.home-assistant.io/docs/automation/using_blueprints/)
+For a copy hosted on GitHub, download [the import page](docs/import.html) (on GitHub, use **Download raw file**), open the downloaded HTML in a browser and enter the repository URL. In a downloaded ZIP, open `docs/import.html` directly. Each button opens Home Assistant's import dialog for one blueprint. You can also paste the link to an individual hosted YAML file directly in the Blueprints tab. [Home Assistant import guide](https://www.home-assistant.io/docs/automation/using_blueprints/)
 
 ## Verify
 
