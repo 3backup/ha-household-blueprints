@@ -2,18 +2,20 @@
 
 import asyncio
 import json
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import shutil
 import tempfile
 import unittest
 
 import yaml
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 from zoneinfo import ZoneInfo
 
 from homeassistant import bootstrap, loader
 from homeassistant.components.local_calendar.calendar import LocalCalendarEntity
+from homeassistant.components.local_todo.todo import LocalTodoListEntity
+from homeassistant.components.todo import TodoItem, TodoItemStatus
 from homeassistant.components.persistent_notification import async_register_callback
 from homeassistant.components.telegram_bot.services import SERVICE_SCHEMA_SEND_MESSAGE
 from homeassistant.core import HomeAssistant, callback
@@ -166,6 +168,15 @@ class WeeklyAgendaTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(telegram_calls[0]["parse_mode"], "plain_text")
         self.assertIn("Paper models", telegram_calls[0]["message"])
 
+        # Follow the full recovery action path, including the configured time variable
+        # and notification service, without changing the system clock of the container.
+        with patch.object(dt_util, "now", return_value=now.replace(hour=10, minute=0)):
+            await self.call("automation", "trigger", "automation.polish_agenda",
+                            variables={"trigger": {"id": "skipped_time"}})
+            message = await asyncio.wait_for(received.get(), 5)
+            self.assertIn("Kalendarz · ", message)
+            self.assertIn("Paper models", message)
+
         original_get_events = LocalCalendarEntity.async_get_events
         async def fail_one_calendar(entity, *args, **kwargs):
             if entity.entity_id == CALENDARS[1]:
@@ -180,9 +191,64 @@ class WeeklyAgendaTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Last day", message)
             self.assertNotIn("Drawing", message)
 
+        # Some integrations supply tasks with no summary. Feed the HA entity model
+        # through todo.get_items, including its omission of fields with a None value.
+        with patch.object(LocalTodoListEntity, "todo_items", new_callable=PropertyMock) as todo_items:
+            todo_items.return_value = [
+                TodoItem(uid=str(i), status=TodoItemStatus.NEEDS_ACTION, summary=summary)
+                for i, summary in enumerate([None, "", "   ", "Named task"])
+            ]
+            for name, untitled in [("scheduled_agenda", "Untitled task"), ("polish_agenda", "Zadanie bez tytułu")]:
+                await self.call("automation", "trigger", f"automation.{name}")
+                message = await asyncio.wait_for(received.get(), 5)
+                self.assertEqual(message.count(untitled), 3)
+                for text in ["Named task", "Paper models", "Drawing"]:
+                    self.assertIn(text, message)
+
         await self.call("automation", "trigger", "automation.empty_agenda")
         await self.hass.async_block_till_done()
         self.assertTrue(received.empty(), "A successfully read empty week must be silent")
+
+    async def test_sunday_delivery_clock_changes(self):
+        source = await self.hass.async_add_executor_job(load_yaml, SOURCE)
+        gap_trigger = next(trigger for trigger in source["triggers"] if trigger.get("id") == "skipped_time")
+        gap = Template(gap_trigger["value_template"], self.hass)
+        gate = Template(source["conditions"][1]["value_template"], self.hass)
+        delay_step = next(action for action in source["actions"] if "if" in action and
+                          any("delay" in step for step in action.get("then", [])))
+        seconds = Template(delay_step["then"][0]["delay"]["seconds"], self.hass)
+
+        # The same expression matcher drives HA's native time trigger. Feed actual
+        # UTC minutes through both branches so folded local hours stay distinct.
+        for month, day, expected_hour, native_count in [(3, 29, 1, 0), (10, 25, 0, 2)]:
+            with self.subTest(month=month):
+                utc_start = datetime(2026, month, day, tzinfo=UTC) - timedelta(hours=1)
+                utc_end = utc_start + timedelta(hours=5)
+                native = []
+                cursor = utc_start
+                while cursor < utc_end:
+                    candidate = dt_util.find_next_time_expression_time(
+                        cursor.astimezone(ZONE), [20], [30], [2],
+                    ).astimezone(UTC)
+                    if candidate >= utc_end:
+                        break
+                    native.append(candidate)
+                    cursor = candidate + timedelta(seconds=1)
+                self.assertEqual(len(native), native_count)
+                deliveries = []
+                for candidate in native:
+                    trigger = {"id": "wall_clock", "now": candidate.astimezone(ZONE)}
+                    if gate.async_render({"trigger": trigger}):
+                        deliveries.append(candidate)
+                cursor = utc_start
+                while cursor < utc_end:
+                    with patch.object(dt_util, "now", return_value=cursor.astimezone(ZONE)):
+                        if gap.async_render({"selected_time": "02:30:20"}):
+                            self.assertTrue(gate.async_render({"trigger": {"id": "skipped_time"}}))
+                            delay = seconds.async_render({"selected_time": "02:30:20"})
+                            deliveries.append(cursor + timedelta(seconds=delay))
+                    cursor += timedelta(minutes=1)
+                self.assertEqual(deliveries, [datetime(2026, month, day, expected_hour, 30, 20, tzinfo=UTC)])
 
     async def test_clock_changes_and_message_bounds(self):
         source = await self.hass.async_add_executor_job(load_yaml, SOURCE)

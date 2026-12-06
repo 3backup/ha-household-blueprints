@@ -9,6 +9,8 @@ Receive one message with calendar events and open tasks for the next seven local
 3. Create an automation from **Weekly household agenda**, select your calendars and list, choose English or Polish, and save. Leave the default delivery action selected for a notification inside Home Assistant.
 4. Open the saved automation and choose **Run actions**. Check **Notifications** in the sidebar. This manual preview uses today's date; scheduled delivery starts on your chosen day at the configured local time.
 
+If the clocks skip your selected time, delivery moves forward by the size of the change. For example, a 02:30 delivery runs at 03:30 when the clock jumps from 02:00 to 03:00. If 02:30 occurs twice in autumn, the first occurrence sends the summary. Home Assistant must be running for scheduled delivery.
+
 The first local date is included; the date exactly seven days later belongs to the next summary. All-day events retain their dates. An event spanning multiple dates shows the last included date. Titles appear with their calendar label. Timed entries follow Home Assistant's time zone. Tasks are grouped by due date. Upcoming tasks outside the window and completed tasks are skipped.
 
 A summary shows up to eight events, four overdue tasks, eight tasks this week and four tasks without a due date. Extra rows are counted. The automation skips an empty week. If a calendar or the task list is unavailable, the message identifies the missing source type and includes any available results. A failed delivery is visible in the automation trace.
