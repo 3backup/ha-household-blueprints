@@ -3,6 +3,7 @@
 from contextlib import nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import MappingProxyType
 import logging
 import shutil
 import tempfile
@@ -38,16 +39,19 @@ def local(timestamp):
 
 
 def inputs(room):
-    return {
+    values = {
         "contact": f"binary_sensor.{room}",
         "availability": [BRIDGE] if room == "west" else [],
         "helper": f"input_text.{room}",
         "bot_entry": BOT,
-        "bot_events": EVENT,
         "chat_id": str(CHAT),
         "user_ids": f"{ALICE}, {BOB}",
         "language": "en" if room == "west" else "pl",
     }
+    if room == "east":
+        # A saved automation from the first revision can keep its old selector.
+        values["bot_events"] = EVENT
+    return values
 
 
 class WindowTests(unittest.IsolatedAsyncioTestCase):
@@ -89,8 +93,15 @@ class WindowTests(unittest.IsolatedAsyncioTestCase):
         for domain in ("homeassistant", "persistent_notification", "input_text"):
             self.assertTrue(await async_setup_component(hass, domain, config), domain)
         self.assertTrue(await async_setup_component(hass, "automation", config))
-        hass.services.async_register("telegram_bot", "send_message", self.send_message,
-                                     schema=SERVICE_SCHEMA_SEND_MESSAGE, supports_response=SupportsResponse.OPTIONAL)
+        # Register a synthetic bot config entry without loading a real bot or network client.
+        self.bot = config_entries.ConfigEntry(
+            entry_id=BOT, domain="telegram_bot", title="Fixture bot", data={}, options={},
+            source="user", version=1, minor_version=1, unique_id=None,
+            subentries_data=(), discovery_keys=MappingProxyType({}),
+            state=config_entries.ConfigEntryState.LOADED,
+        )
+        hass.config_entries._entries[BOT] = self.bot
+        self.register_sender()
 
         async def answer(call):
             self.answers.append(dict(call.data))
@@ -127,6 +138,12 @@ class WindowTests(unittest.IsolatedAsyncioTestCase):
         await entity.async_trigger({"trigger": {"platform": "time_pattern", "id": "check"}})
         await self.hass.async_block_till_done()
 
+    def register_sender(self):
+        self.hass.services.async_register(
+            "telegram_bot", "send_message", self.send_message,
+            schema=SERVICE_SCHEMA_SEND_MESSAGE, supports_response=SupportsResponse.OPTIONAL,
+        )
+
     async def send_message(self, call):
         self.messages.append(dict(call.data))
         if self.response == "missing":
@@ -146,6 +163,12 @@ class WindowTests(unittest.IsolatedAsyncioTestCase):
             "chat_id": chat, "user_id": user, "bot": {"id": 103, "config_entry_id": bot},
             "message": {"chat": {"id": chat}, "from": {"id": 103}, "message_id": message},
         }
+        # A real inbound callback fires on the bus AND updates the event entity.
+        # Only the latter can be replayed by entity restoration.
+        self.hass.bus.async_fire(
+            "telegram_callback", {key: value for key, value in attrs.items() if key != "event_type"},
+            time_fired=stamp.timestamp(),
+        )
         self.set_state(EVENT, stamp.isoformat(), attributes=attrs)
         if wait:
             await self.hass.async_block_till_done()
@@ -222,6 +245,65 @@ class WindowTests(unittest.IsolatedAsyncioTestCase):
         self.set_state("binary_sensor.west", "unavailable")
         await self.click()
         self.assertEqual(self.answers, [])
+
+    async def test_restoring_recent_event_state_does_not_confirm_a_rejected_click(self):
+        self.open("west")
+        await self.tick()
+        self.set_state("binary_sensor.west", "unavailable")
+        await self.click(1)
+        old_event = self.hass.states.get(EVENT)
+        self.assertEqual(self.memory("west"), "2026-03-28|1")
+        self.set_state(EVENT, "unavailable", attributes={"restored": True})
+        self.now += timedelta(seconds=30)
+        self.open("west", 0)
+        self.set_state(EVENT, old_event.state, attributes=old_event.attributes)
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.memory("west"), "2026-03-28|1")
+        self.assertEqual(self.answers, [])
+        self.set_state(EVENT, "unknown")
+        await self.hass.async_block_till_done()
+        await self.click(1)
+        self.assertEqual(self.memory("west"), "2026-03-28|quiet")
+        self.assertEqual(len(self.answers), 1)
+
+    async def test_closed_while_bridge_offline_invalidates_only_unanswered_card(self):
+        self.open("west")
+        await self.tick()
+        self.set_state(BRIDGE, "unavailable")
+        self.set_state("binary_sensor.west", "off")
+        self.open("west", 0)
+        await self.hass.async_block_till_done()
+        self.set_state(BRIDGE, "on")
+        await self.click(1)
+        self.assertEqual(self.answers, [])
+        self.assertEqual(self.memory("west"), "")
+        await self.tick()
+        self.assertEqual(len(self.messages), 1)
+        self.now += timedelta(minutes=60)
+        await self.tick()
+        await self.click(2)
+        self.set_state(BRIDGE, "unavailable")
+        self.set_state("binary_sensor.west", "off")
+        self.open("west", 0)
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.memory("west"), "2026-03-28|quiet")
+
+    async def test_unregistered_sender_can_deliver_once_after_setup(self):
+        self.open("west")
+        self.hass.services.async_remove("telegram_bot", "send_message")
+        self.bot._async_set_state(self.hass, config_entries.ConfigEntryState.SETUP_IN_PROGRESS, None)
+        await self.tick()
+        self.assertNotIn("|", self.memory("west"))
+        self.bot._async_set_state(self.hass, config_entries.ConfigEntryState.LOADED, None)
+        # Cover the race where the action disappears after the loaded-state check.
+        with self.assertLogs("homeassistant.components.automation.west", "ERROR"):
+            await self.tick()
+        self.assertNotIn("|", self.memory("west"))
+        self.register_sender()
+        await self.tick()
+        await self.tick()
+        self.assertEqual(self.memory("west"), "2026-03-28|1")
+        self.assertEqual(len(self.messages), 1)
 
     async def test_delivery_without_a_unique_receipt_is_not_repeated(self):
         for result in ("missing", "multiple", "exception"):
