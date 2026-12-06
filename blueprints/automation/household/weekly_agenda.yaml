@@ -37,6 +37,10 @@ blueprint:
             - {label: Sunday, value: sun}
     send_time:
       name: Local delivery time
+      description: >-
+        A skipped clock time moves forward by the size of the clock change
+        (02:30 becomes 03:30 for a one-hour jump). A repeated time sends once,
+        at its first occurrence.
       default: "08:00:00"
       selector:
         time:
@@ -59,12 +63,25 @@ blueprint:
         action:
 
 mode: single
+trigger_variables:
+  selected_time: !input send_time
 triggers:
   - trigger: time
+    id: wall_clock
     at: !input send_time
+  # The native wall-clock trigger cannot fire at a time that does not exist.
+  - trigger: template
+    id: skipped_time
+    value_template: >-
+      {% set requested = today_at(selected_time).replace(fold=0) %}
+      {% set actual = as_local(as_datetime(as_timestamp(requested))) %}
+      {{ requested.time() != actual.time()
+         and (as_timestamp(now()) // 60) == (as_timestamp(actual) // 60) }}
 conditions:
   - condition: time
     weekday: !input send_day
+  - condition: template
+    value_template: "{{ trigger.id != 'wall_clock' or as_local(trigger.now).fold == 0 }}"
 
 actions:
   - variables:
@@ -75,6 +92,13 @@ actions:
       end_time: "{{ (today_at('00:00') + timedelta(days=7)).isoformat() }}"
       calendars_read: []
       task_reply: {}
+  - if:
+      - condition: template
+        value_template: "{{ trigger is defined and trigger.id | default('') == 'skipped_time' }}"
+    then:
+      # Home Assistant evaluates clock-dependent template triggers at minute boundaries.
+      - delay:
+          seconds: "{{ [0, as_timestamp(today_at(selected_time).replace(fold=0)) - as_timestamp(now())] | max }}"
   - repeat:
       for_each: "{{ calendars }}"
       sequence:
@@ -139,7 +163,7 @@ actions:
                     {%- set when = when ~ '–' ~ local_finish.strftime('%H:%M' if start.date() == local_finish.date() else '%d.%m %H:%M') -%}
                   {%- endif -%}
                 {%- endif -%}
-                {%- set title = (event.summary | default('', true) or ('Wydarzenie' if pl else 'Event')).split() | join(' ') -%}
+                {%- set title = (event.get('summary') or '').split() | join(' ') or ('Wydarzenie' if pl else 'Event') -%}
                 {%- set label = calendar.label.split() | join(' ') -%}
                 {%- set text = '• ' ~ when ~ ' · ' ~ title | truncate(42, true, '…', 0) ~ ' (' ~ label | truncate(16, true, '…', 0) ~ ')' -%}
                 {%- set plan.rows = plan.rows + [{'sort': as_timestamp(sort_time), 'text': text}] -%}
@@ -163,7 +187,8 @@ actions:
         {%- set items = task_reply.get(todo_list, {}).get('items') -%}
         {%- set tasks = namespace(overdue=[], upcoming=[], undated=[]) -%}
         {%- for item in items or [] -%}
-          {%- set title = item.summary.split() | join(' ') | truncate(42, true, '…', 0) -%}
+          {%- set title = (item.get('summary') or '').split() | join(' ') or ('Zadanie bez tytułu' if pl else 'Untitled task') -%}
+          {%- set title = title | truncate(42, true, '…', 0) -%}
           {%- set due = item.get('due') -%}
           {%- if not due -%}
             {%- set tasks.undated = tasks.undated + [{'date': '', 'text': title}] -%}
