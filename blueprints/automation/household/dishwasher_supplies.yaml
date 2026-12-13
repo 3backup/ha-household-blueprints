@@ -1,0 +1,140 @@
+blueprint:
+  name: Dishwasher salt and rinse aid
+  description: >-
+    Track two refill warnings separately. Alert when a supply runs low and
+    repeat while its sensor still indicates a shortage. Use a dedicated Text
+    helper so elapsed time survives a restart. Requires continuous status sensors.
+  domain: automation
+  source_url: https://github.com/3backup/ha-household-blueprints/blob/main/blueprints/automation/household/dishwasher_supplies.yaml
+  homeassistant:
+    min_version: 2026.11.0
+  input:
+    salt:
+      name: Salt low
+      description: Choose the shortage indicator, not a sensor for refill events.
+      selector:
+        entity:
+          filter:
+            - domain: binary_sensor
+            - domain: sensor
+    rinse:
+      name: Rinse aid low
+      description: Choose the shortage indicator, not a sensor for refill events.
+      selector:
+        entity:
+          filter:
+            - domain: binary_sensor
+            - domain: sensor
+    helper:
+      name: Dedicated Text helper
+      description: Use a minimum length of 0, maximum at least 40, no initial value and no pattern.
+      selector:
+        entity:
+          filter:
+            - domain: input_text
+    interval_hours:
+      name: Repeat interval for each warning
+      default: 24
+      selector:
+        number:
+          min: 1
+          max: 168
+          mode: box
+          unit_of_measurement: h
+    language:
+      name: Message language
+      default: en
+      selector:
+        select:
+          options:
+            - {label: English, value: en}
+            - {label: Polski, value: pl}
+    delivery:
+      name: Delivery actions
+      description: 'Use {{ supply_message }} and optionally {{ supply_kind }} (salt or rinse).'
+      default:
+        - action: persistent_notification.create
+          data:
+            notification_id: "{{ notice_id }}"
+            message: "{{ supply_message }}"
+      selector:
+        action:
+
+mode: queued
+max: 20
+triggers:
+  - trigger: state
+    entity_id: !input salt
+    to: null
+    id: salt
+  - trigger: state
+    entity_id: !input rinse
+    to: null
+    id: rinse
+  - trigger: time_pattern
+    minutes: "/1"
+    id: minute
+  - trigger: homeassistant
+    event: start
+    id: startup
+
+actions:
+  - variables:
+      salt: !input salt
+      rinse: !input rinse
+      memory: !input helper
+      language: !input language
+      hours_between: !input interval_hours
+      now_s: "{{ as_timestamp(now()) | int }}"
+  - condition: template
+    value_template: "{{ states[memory] is not none and not is_state(memory, 'unavailable') and salt != rinse }}"
+  - repeat:
+      for_each:
+        - salt
+        - rinse
+      sequence:
+        - variables:
+            supply_kind: "{{ repeat.item }}"
+            sensor_id: "{{ salt if supply_kind == 'salt' else rinse }}"
+            notice_id: "{{ 'household_' ~ supply_kind ~ '_' ~ this.entity_id.split('.')[1] }}"
+            parts: "{{ states(memory).split('|') }}"
+            last_salt: "{{ parts[1] | int(0) if parts | length == 3 and parts[0] == 'sent' else 0 }}"
+            last_rinse: "{{ parts[2] | int(0) if parts | length == 3 and parts[0] == 'sent' else 0 }}"
+            last: "{{ last_salt if supply_kind == 'salt' else last_rinse }}"
+            low: "{{ states(sensor_id) in ['on','present','low'] }}"
+            cleared: >-
+              {{ last > 0 and states(sensor_id) in ['off','absent','normal','ok']
+                 and now_s - as_timestamp(states[sensor_id].last_changed) >= 600 }}
+            due: "{{ low and (last == 0 or now_s - last >= hours_between | int * 3600) }}"
+        # If a delivery service fails, leave that timestamp untouched and
+        # still process the other supply. Retry on the next check.
+        - continue_on_error: true
+          if:
+            - condition: template
+              value_template: "{{ due or cleared }}"
+          then:
+            - if:
+                - condition: template
+                  value_template: "{{ due }}"
+              then:
+                - variables:
+                    supply_message: >-
+                      {% if language == 'pl' %}
+                        {{ 'Uzupełnij sól w zmywarce.' if supply_kind == 'salt' else 'Uzupełnij nabłyszczacz w zmywarce.' }}
+                      {% else %}
+                        {{ 'Refill the dishwasher salt.' if supply_kind == 'salt' else 'Refill the dishwasher rinse aid.' }}
+                      {% endif %}
+                - sequence: !input delivery
+              else:
+                - action: persistent_notification.dismiss
+                  data:
+                    notification_id: "{{ notice_id }}"
+            - variables:
+                stamp: "{{ now_s if due else 0 }}"
+            - action: input_text.set_value
+              target:
+                entity_id: "{{ memory }}"
+              data:
+                value: >-
+                  {{ 'sent|' ~ (stamp if supply_kind == 'salt' else last_salt)
+                     ~ '|' ~ (stamp if supply_kind == 'rinse' else last_rinse) }}

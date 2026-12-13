@@ -9,7 +9,7 @@ jobs:
       fail-fast: false
       matrix:
         version: ['2026.11.1', '2026.12.0']
-        feature: [weekly_agenda, night_window]
+        feature: [weekly_agenda, night_window, appliances]
     steps:
       - uses: actions/checkout@v4
       - name: Run in isolated Home Assistant

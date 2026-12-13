@@ -1,0 +1,188 @@
+blueprint:
+  name: Laundry pickup reminder
+  description: >-
+    Follow a washer or dryer from running to finished. Remind the household until
+    someone opens the door or presses an optional button. Use a separate Text
+    helper for each appliance. See the guide for supported sensor states.
+  domain: automation
+  source_url: https://github.com/3backup/ha-household-blueprints/blob/main/blueprints/automation/household/laundry_reminder.yaml
+  homeassistant:
+    min_version: 2026.11.0
+  input:
+    cycle:
+      name: Program status sensor
+      description: Choose a sensor with distinct running and successful completion states.
+      selector:
+        entity:
+          filter:
+            - domain: sensor
+    running:
+      name: Running state
+      description: Use the raw state from Developer Tools, for example run or running.
+      default: "run"
+      selector:
+        text:
+    finished:
+      name: Successful completion state
+      description: Use a distinct raw state. A generic idle state cannot distinguish cancellation.
+      default: "finished"
+      selector:
+        text:
+    door:
+      name: Appliance door
+      description: Open must report on or open. Closed must report off or closed.
+      selector:
+        entity:
+          filter:
+            - domain: binary_sensor
+            - domain: sensor
+    helper:
+      name: Dedicated Text helper
+      description: Use a minimum length of 0, maximum at least 40, no initial value and no pattern.
+      selector:
+        entity:
+          filter:
+            - domain: input_text
+    acknowledge:
+      name: Optional pickup button
+      description: Press this Button helper after pickup. The next minute check will stop reminders.
+      default: ""
+      selector:
+        entity:
+          filter:
+            - domain: input_button
+    delay_minutes:
+      name: First reminder after
+      default: 60
+      selector:
+        number:
+          min: 1
+          max: 720
+          unit_of_measurement: min
+          mode: box
+    repeat_minutes:
+      name: Repeat interval
+      default: 20
+      selector:
+        number:
+          min: 1
+          max: 720
+          unit_of_measurement: min
+          mode: box
+    language:
+      name: Message language
+      default: en
+      selector:
+        select:
+          options:
+            - {label: English, value: en}
+            - {label: Polski, value: pl}
+    delivery:
+      name: Delivery actions
+      description: 'Use {{ laundry_message }} as the message body. The default uses one Home Assistant notification.'
+      default:
+        - action: persistent_notification.create
+          data:
+            notification_id: "{{ notice_id }}"
+            message: "{{ laundry_message }}"
+      selector:
+        action:
+
+mode: queued
+max: 20
+triggers:
+  - trigger: state
+    entity_id: !input cycle
+    to: null
+    id: program
+  - trigger: state
+    entity_id: !input door
+    to: null
+    id: door
+  - trigger: time_pattern
+    minutes: "/1"
+    id: minute
+  - trigger: homeassistant
+    event: start
+    id: startup
+
+actions:
+  - variables:
+      cycle: !input cycle
+      door: !input door
+      memory: !input helper
+      button: !input acknowledge
+      running: !input running
+      finished: !input finished
+      first: !input delay_minutes
+      interval: !input repeat_minutes
+      language: !input language
+      notice_id: "{{ 'household_laundry_' ~ this.entity_id.split('.')[1] }}"
+      source: "{{ trigger.id | default('manual') if trigger is defined else 'manual' }}"
+  - condition: template
+    value_template: >-
+      {{ states[memory] is not none and not is_state(memory, 'unavailable') and running != finished
+         and running not in ['unknown','unavailable','']
+         and finished not in ['unknown','unavailable',''] }}
+  - variables:
+      old: "{{ states(memory) }}"
+      now_s: "{{ as_timestamp(now()) | int }}"
+      status: >-
+        {{ trigger.to_state.state if source == 'program' and trigger.to_state is not none else states(cycle) }}
+      opened: >-
+        {{ states(door) in ['on','open'] or (source == 'door' and trigger.to_state is not none
+           and trigger.to_state.state in ['on','open']) }}
+      pressed: "{{ as_timestamp(states(button), 0) if button else 0 }}"
+      parts: "{{ old.split('|') }}"
+      ended: "{{ parts[1] | int(0) if parts | length == 3 and parts[0] == 'waiting' else 0 }}"
+      due: "{{ parts[2] | int(0) if ended > 0 else 0 }}"
+  - variables:
+      # Remember an active program through a pause or reconnect. Cancel on any
+      # other intermediate state so an aborted cycle cannot create a reminder.
+      next_state: >-
+        {% if status == running %}
+          armed
+        {% elif ended > 0 and due > 0 %}
+          {{ 'idle' if opened or pressed > ended else old }}
+        {% elif old == 'armed' and status == finished and not opened %}
+          {{ 'waiting|' ~ now_s ~ '|' ~ (now_s + first | int * 60) }}
+        {% elif old == 'armed' and status in ['pause','paused','unknown','unavailable'] %}
+          armed
+        {% else %}
+          idle
+        {% endif %}
+  - if:
+      - condition: template
+        value_template: "{{ next_state != old }}"
+    then:
+      - action: input_text.set_value
+        target:
+          entity_id: "{{ memory }}"
+        data:
+          value: "{{ next_state }}"
+      - if:
+          - condition: template
+            value_template: "{{ ended > 0 and next_state in ['idle','armed'] }}"
+        then:
+          - action: persistent_notification.dismiss
+            data:
+              notification_id: "{{ notice_id }}"
+  - condition: template
+    value_template: >-
+      {{ ended > 0 and due > 0 and next_state == old and now_s >= due
+         and states(door) in ['off','closed'] and has_value(cycle)
+         and states(cycle) not in [running, 'pause', 'paused', 'error', 'aborting'] }}
+  - variables:
+      laundry_message: >-
+        {% set minutes = (now_s - ended) // 60 %}
+        {% if language == 'pl' %}
+          Od zakończenia programu minęło {{ minutes }} min. Wyjmij pranie.
+        {% else %}
+          The cycle finished {{ minutes }} min ago. Please take out the laundry.
+        {% endif %}
+  - sequence: !input delivery
+  - action: input_text.set_value
+    target:
+      entity_id: "{{ memory }}"
+    data:
+      value: "{{ 'waiting|' ~ ended ~ '|' ~ (now_s + interval | int * 60) }}"
