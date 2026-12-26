@@ -1,0 +1,123 @@
+blueprint:
+  name: Last successful update monitor
+  description: >-
+    Watch a timestamp sensor such as the last successfully displayed frame.
+    Notify once per interruption and once after a new successful update.
+    Use a dedicated Text helper and an enabled toggle. Checks every minute.
+  domain: automation
+  homeassistant:
+    min_version: 2026.11.0
+  source_url: https://github.com/3backup/ha-household-blueprints/blob/main/blueprints/automation/household/update_watch.yaml
+  input:
+    source:
+      name: Last successful update (timestamp sensor)
+      selector:
+        entity:
+          filter:
+            - domain: sensor
+              device_class: timestamp
+    enabled:
+      name: Monitor while this toggle is on
+      selector:
+        entity:
+          filter:
+            - domain: input_boolean
+    helper:
+      name: Dedicated Text helper
+      description: Minimum 0, maximum at least 40, no initial value or pattern.
+      selector:
+        entity:
+          filter:
+            - domain: input_text
+    minutes:
+      name: Maximum gap in minutes
+      default: 10
+      selector:
+        number:
+          min: 1
+          max: 1440
+          mode: box
+    delivery:
+      name: Notification actions
+      description: 'Use {{ watch_event }} (stale or recovered) and {{ watch_message }}.'
+      selector:
+        action:
+      default:
+        - action: persistent_notification.create
+          data:
+            notification_id: "{{ notice_id }}"
+            message: "{{ watch_message }}"
+
+mode: queued
+max: 10
+triggers:
+  - trigger: time_pattern
+    minutes: "/1"
+  - trigger: state
+    entity_id: !input source
+    to: null
+  - trigger: state
+    entity_id: !input enabled
+    to: "on"
+  - trigger: homeassistant
+    event: start
+
+actions:
+  - variables:
+      source: !input source
+      enabled: !input enabled
+      memory: !input helper
+      gap: !input minutes
+  - condition: template
+    value_template: "{{ is_state(enabled, 'on') and states[memory] is not none and not is_state(memory, 'unavailable') }}"
+  - variables:
+      now_s: "{{ as_timestamp(now()) | int }}"
+      stamp: "{{ as_timestamp(states(source), 0) | int }}"
+      limit: "{{ gap | int * 60 }}"
+      saved: "{{ states(memory) }}"
+      since: "{{ (saved.split('|')[1] | int(0)) if '|' in saved else 0 }}"
+      alerted: "{{ saved.startswith('alert|') }}"
+      rejected: "{{ (saved.split('|')[2] | int(0)) if saved.count('|') == 2 else 0 }}"
+      blocked: "{{ stamp if stamp > now_s else rejected }}"
+      valid: "{{ 0 < stamp <= now_s and stamp != blocked }}"
+      fresh: "{{ valid and now_s - stamp < limit }}"
+  - choose:
+      - conditions: "{{ not alerted and not valid and not saved.startswith('wait|') }}"
+        sequence:
+          - action: input_text.set_value
+            target:
+              entity_id: !input helper
+            data:
+              value: "{{ 'wait|' ~ now_s ~ '|' ~ blocked }}"
+      - conditions: "{{ not alerted and fresh and saved.startswith('wait|') }}"
+        sequence:
+          - action: input_text.set_value
+            target:
+              entity_id: !input helper
+            data:
+              value: "healthy"
+      - conditions: >-
+          {{ (alerted and fresh and stamp > since) or
+             (not alerted and not fresh and (valid or
+             (saved.startswith('wait|') and now_s - since >= limit))) }}
+        sequence:
+          - variables:
+              watch_event: "{{ 'recovered' if alerted else 'stale' }}"
+              notice_id: "{{ 'update_watch_' ~ this.entity_id.split('.')[1] }}"
+              watch_message: >-
+                {{ source }}: {{ 'updates resumed.' if alerted else
+                'no confirmed update within ' ~ gap ~ ' minutes.' }}
+          - sequence: !input delivery
+          - action: input_text.set_value
+            target:
+              entity_id: !input helper
+            data:
+              value: "{{ 'healthy' if alerted else 'alert|' ~ now_s ~ '|' ~ blocked }}"
+
+      - conditions: "{{ blocked != rejected and (alerted or saved.startswith('wait|')) }}"
+        sequence:
+          - action: input_text.set_value
+            target:
+              entity_id: !input helper
+            data:
+              value: "{{ saved.split('|')[0] ~ '|' ~ since ~ '|' ~ blocked }}"

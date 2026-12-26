@@ -6,6 +6,7 @@
 | Night window reminder | Ask the group once about an open window. One authorized Telegram reply mutes that window for the night. | [Guide and illustrated example](docs/night-window.md) · [YAML](blueprints/automation/household/night_window.yaml) |
 | Laundry pickup reminder | After a completed cycle, remind until the door opens or someone confirms pickup. | [Guide and import](docs/appliances.md#laundry-pickup) · [YAML](blueprints/automation/household/laundry_reminder.yaml) |
 | Dishwasher salt and rinse aid | Repeat each low-supply warning independently until its sensor stays clear. | [Guide and import](docs/appliances.md#dishwasher-supplies) · [YAML](blueprints/automation/household/dishwasher_supplies.yaml) |
+| Last successful update | Warn once when a timestamp stops advancing and confirm recovery. | [Guide and import](docs/update-watch.md) · [YAML](blueprints/automation/household/update_watch.yaml) |
 
 ## Install
 
